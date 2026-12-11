@@ -17,6 +17,7 @@ No credentials, hostnames or environment files live in this repo. Deployment set
 - Server-side alert filtering, so the client doesn't pull every alert and filter it locally
 - `search_after` pagination for large alert sets
 - Raw JSON output option
+- Branch `farmhouse-alert-filters` (not yet merged): `max_level`, `rule_id`, `description_contains`, `agent_name`, `field_filters`, `count_by_rule`; unknown parameters are rejected
 
 ## Build (Windows)
 

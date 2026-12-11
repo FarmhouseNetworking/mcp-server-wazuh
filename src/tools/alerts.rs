@@ -28,6 +28,7 @@ use super::ToolModule;
 
 /// Parameters for getting alert summary
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct GetAlertSummaryParams {
     #[schemars(description = "Maximum number of alerts to retrieve in this page (default: 300). A single page is still bounded by the indexer's index.max_result_window (10,000 by default) - use search_after to page past that instead of raising this.")]
     pub limit: Option<u32>,
@@ -49,6 +50,24 @@ pub struct GetAlertSummaryParams {
 
     #[schemars(description = "If true, return the full raw alert JSON (_source) for each hit instead of the flattened Alert ID/Time/Agent/Level/Description summary. Use this when you need fields the summary doesn't surface, e.g. OAuth client IDs, message senders/recipients, or other nested data.* fields.")]
     pub raw: Option<bool>,
+
+    #[schemars(description = "Only include alerts with rule.level <= this value. Combine with min_level for a band, e.g. min_level 10 and max_level 11.")]
+    pub max_level: Option<u32>,
+
+    #[schemars(description = "Only include alerts whose rule.id is in this list, e.g. [\"110558\",\"110152\"].")]
+    pub rule_id: Option<Vec<String>>,
+
+    #[schemars(description = "Case-insensitive substring match on rule.description, e.g. \"Device-code flow\".")]
+    pub description_contains: Option<String>,
+
+    #[schemars(description = "Exact agent.name match.")]
+    pub agent_name: Option<String>,
+
+    #[schemars(description = "Exact-match filters on any alert field, as an object such as {\"data.office365.UserId\": \"user@example.com\"}. All entries must match.")]
+    pub field_filters: Option<std::collections::HashMap<String, String>>,
+
+    #[schemars(description = "If true, return a count of matching alerts grouped by rule.id (with level and description) instead of the alerts themselves. Honors every other filter. Use for volume baselines and drift checks.")]
+    pub count_by_rule: Option<bool>,
 }
 
 /// Alert tools implementation
@@ -64,7 +83,7 @@ impl AlertTools {
 
     #[tool(
         name = "get_wazuh_alert_summary",
-        description = "Retrieves Wazuh security alerts. Supports server-side filtering by minimum rule level and/or a time range (start_time/end_time or hours_ago), search_after pagination to page past the indexer's 10,000-result window, and an optional raw JSON mode for fields the flattened summary doesn't cover."
+        description = "Retrieves Wazuh security alerts. Supports server-side filtering by minimum rule level and/or a time range (start_time/end_time or hours_ago), search_after pagination to page past the indexer's 10,000-result window, an optional raw JSON mode for fields the flattened summary doesn't cover, filters by max_level, rule_id list, description_contains, agent_name and arbitrary field_filters, and count_by_rule to return per-rule counts instead of alerts. Unknown parameters are rejected."
     )]
     pub async fn get_wazuh_alert_summary(
         &self,
@@ -86,6 +105,25 @@ impl AlertTools {
         let mut filters: Vec<Value> = Vec::new();
         if let Some(lvl) = params.min_level {
             filters.push(json!({ "range": { "rule.level": { "gte": lvl } } }));
+        }
+        if let Some(max) = params.max_level {
+            filters.push(json!({ "range": { "rule.level": { "lte": max } } }));
+        }
+        if let Some(ref ids) = params.rule_id {
+            if !ids.is_empty() {
+                filters.push(json!({ "terms": { "rule.id": ids } }));
+            }
+        }
+        if let Some(ref d) = params.description_contains {
+            filters.push(json!({ "wildcard": { "rule.description": { "value": format!("*{}*", d), "case_insensitive": true } } }));
+        }
+        if let Some(ref a) = params.agent_name {
+            filters.push(json!({ "term": { "agent.name": a } }));
+        }
+        if let Some(ref ff) = params.field_filters {
+            for (k, v) in ff {
+                filters.push(json!({ "match_phrase": { k.as_str(): v } }));
+            }
         }
         if start_time.is_some() || end_time.is_some() {
             let mut range = serde_json::Map::new();
@@ -127,6 +165,21 @@ impl AlertTools {
             "Retrieving Wazuh alert summary"
         );
 
+        if params.count_by_rule.unwrap_or(false) {
+            query_body["size"] = json!(0);
+            query_body["track_total_hits"] = json!(true);
+            if let Some(obj) = query_body.as_object_mut() {
+                obj.remove("sort");
+                obj.remove("search_after");
+            }
+            query_body["aggs"] = json!({
+                "by_rule": {
+                    "terms": { "field": "rule.id", "size": 1000 },
+                    "aggs": { "d": { "top_hits": { "size": 1, "_source": ["rule.level", "rule.description"] } } }
+                }
+            });
+        }
+
         let endpoint = "/wazuh-alerts*/_search";
         match self
             .indexer_client
@@ -134,6 +187,47 @@ impl AlertTools {
             .await
         {
             Ok(response) => {
+                if params.count_by_rule.unwrap_or(false) {
+                    let buckets = response
+                        .get("aggregations")
+                        .and_then(|a| a.get("by_rule"))
+                        .and_then(|b| b.get("buckets"))
+                        .and_then(|b| b.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    let total = response
+                        .get("hits")
+                        .and_then(|h| h.get("total"))
+                        .and_then(|t| t.get("value"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    if buckets.is_empty() {
+                        return Self::not_found_result("Wazuh alerts");
+                    }
+                    let mut out = format!(
+                        "Total matching alerts: {}\nCounts by rule.id (count | rule | level | description):",
+                        total
+                    );
+                    for b in buckets {
+                        let key = b
+                            .get("key")
+                            .map(|k| k.as_str().map(|s| s.to_string()).unwrap_or_else(|| k.to_string()))
+                            .unwrap_or_default();
+                        let count = b.get("doc_count").and_then(|c| c.as_u64()).unwrap_or(0);
+                        let src = b
+                            .get("d")
+                            .and_then(|d| d.get("hits"))
+                            .and_then(|h| h.get("hits"))
+                            .and_then(|h| h.get(0))
+                            .and_then(|h| h.get("_source"))
+                            .cloned()
+                            .unwrap_or_else(|| json!({}));
+                        let level = src.get("rule").and_then(|r| r.get("level")).and_then(|l| l.as_u64()).unwrap_or(0);
+                        let desc = src.get("rule").and_then(|r| r.get("description")).and_then(|d| d.as_str()).unwrap_or("");
+                        out.push_str(&format!("\n{} | {} | L{} | {}", count, key, level, desc));
+                    }
+                    return Self::success_result(vec![Content::text(out)]);
+                }
                 let hits = match response
                     .get("hits")
                     .and_then(|h| h.get("hits"))
